@@ -14685,3 +14685,5 @@ unit	{n} MB/sec	{n} MB/s
 #. {n} = a number (keep the braces as they are)
 #, machine
 unit	{n} Mbit/s	{n} Mb/s
+#, machine
+	Your system's yt-dlp may be out of date; MDM updates its own copy.	Your system's yt-dlp may be out of date; MDM updates its own copy.
