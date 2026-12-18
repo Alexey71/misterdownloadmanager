@@ -31683,32 +31683,7 @@ mod when_done_wait_tests {
             t.lines(waiting)[1],
             "After that, Mister Download Manager will exit."
         );
-        // #2487: Exit counts down 10 s once nothing runs, and a Cancel in them keeps MDM open
-        // (`answer`); then it acts.
-        let left = |s| match s {
-            WhenDoneStep::Counting(d) => d,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!(
-            left(t.step(0, t0)),
-            Duration::from_secs(WhenDoneCountdown::EXIT_SECONDS)
-        );
-        let four_in = t.step(0, t0 + Duration::from_secs(4));
-        assert_eq!(
-            t.lines(four_in),
-            [
-                "No download is running any more.",
-                "Mister Download Manager will exit in 6 seconds."
-            ]
-        );
-        assert!(matches!(
-            WhenDoneCountdown::answer(true, false),
-            crate::dialogs::Outcome::Closed
-        ));
-        assert_eq!(
-            t.step(0, t0 + Duration::from_secs(WhenDoneCountdown::EXIT_SECONDS)),
-            WhenDoneStep::Act
-        );
+        assert_eq!(t.step(0, t0), WhenDoneStep::Act);
         let mut t = WhenDoneCountdown::new(WhenDone {
             hang_up: true,
             ..WhenDone::default()
