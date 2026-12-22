@@ -1201,6 +1201,45 @@ ok("a pre-release add-on nudges only an app older than the latest release");
 
 // A page's links past what the host takes in one message (1 MB, crates/ipc MAX_MESSAGE): sent in
 // parts, each under it as every browser writes it, in order, each with the page's referrer and
+// Inline SVG links expose an animated href object. Resolve its value against the element's base.
+{
+  const baseURI = "https://site.test/maps/";
+  const svg = (baseVal) => ({ href: { baseVal }, baseURI });
+  const a = svg("../map.zip");
+  const b = svg("cover.png");
+  const links = [a, b, { href: "https://site.test/map.zip" }, svg("mailto:me@example.org"), svg("http://[")];
+  const document = { baseURI, querySelectorAll: (q) => q === "a[*|href]" ? links : [] };
+  const getSelection = () => ({ rangeCount: 1, containsNode: (el) => el === a });
+  const g = load(fakeApi({ firefox: false }).api, false, { document, getSelection });
+  assert.deepEqual([...g.pageLinks(false)], ["https://site.test/map.zip", baseURI + "cover.png"]);
+  assert.deepEqual([...g.pageLinks(true)], ["https://site.test/map.zip"]);
+  assert.deepEqual([...g.pageImages()].map((i) => i.url), [baseURI + "cover.png"]);
+  ok("#2676, #1781: inline SVG links resolve like HTML links in the page and selection");
+}
+
+// An SVG link with xlink:href only, the form before SVG 2: [href] doesn't match an attribute in a
+// namespace, [*|href] matches both, and baseVal gives href first, then xlink:href.
+{
+  const baseURI = "https://site.test/maps/";
+  const svg = (attrs) => ({ attrs, href: { baseVal: attrs.href ?? attrs["xlink:href"] ?? "" }, baseURI });
+  const old = svg({ "xlink:href": "../old.zip" });
+  const picture = svg({ "xlink:href": "old.png" });
+  const both = svg({ href: "new.png", "xlink:href": "older.png" });
+  const links = [old, picture, both, svg({})];
+  const document = {
+    baseURI,
+    querySelectorAll: (q) => links.filter(({ attrs }) =>
+      (q === "a[href]" && "href" in attrs) || (q === "a[*|href]" && ("href" in attrs || "xlink:href" in attrs))),
+  };
+  const getSelection = () => ({ rangeCount: 1, containsNode: (el) => el === old || el === picture });
+  const g = load(fakeApi({ firefox: false }).api, false, { document, getSelection });
+  assert.deepEqual([...g.pageLinks(false)], ["https://site.test/old.zip", baseURI + "old.png", baseURI + "new.png"]);
+  assert.deepEqual([...g.pageLinks(true)], ["https://site.test/old.zip", baseURI + "old.png"]);
+  assert.deepEqual([...g.pageImages()].map((i) => i.url), [baseURI + "old.png", baseURI + "new.png"]);
+  assert.deepEqual([...g.pageImages(true)].map((i) => i.url), [baseURI + "old.png"]);
+  ok("#2676, #1781: SVG links with xlink:href only are collected too");
+}
+
 // Download all links (#2676): the page's script collects its web links and its magnet links
 // (Link grabber lists both), each once, and leaves out the rest (mailto:, javascript:).
 {
@@ -1214,7 +1253,7 @@ ok("a pre-release add-on nudges only an app older than the latest release");
     "https://x.example/a.zip",
   ];
   const document = {
-    querySelectorAll: (q) => (q === "a[href]" ? hrefs.map((href) => ({ href })) : []),
+    querySelectorAll: (q) => (q === "a[*|href]" ? hrefs.map((href) => ({ href })) : []),
   };
   const g = load(api, false, { document, getSelection: () => ({ rangeCount: 0 }) });
   assert.deepEqual([...g.pageLinks(false)], [hrefs[0], hrefs[1], hrefs[4]]);
@@ -1328,6 +1367,96 @@ ok("a pre-release add-on nudges only an app older than the latest release");
   assert.deepEqual(tabs, ["https://misterdownloadmanager.com/help/browser-help.html#too-large"]);
   assert.equal(store.status.why, "too-large");
   ok("Download all links: a list at the limit whole, past it in parts the host takes, failures explained");
+}
+
+// #3321: Download selected links on a selection without a link takes the addresses written in it as
+// text, and only those; links in it are taken alone, as before; with nothing to take, the help page
+// says so. The menu's own scripts run on a page of fakes: `links` its links ({href, selected}),
+// `text` what the selection reads as, `field` the text box in use.
+{
+  const page = "https://forum.test/topic/1";
+  const magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Show";
+  const nothing = ["https://misterdownloadmanager.com/help/browser-help.html#no-links"];
+  const choose = async ({ text = "", links = [], field = null, info = {}, readable = true, item = "mdm-selected", images = [] }) => {
+    const f = fakeApi({ firefox: false });
+    const selection = {
+      rangeCount: text || links.some((a) => a.selected) ? 1 : 0,
+      containsNode: (a) => Boolean(a.selected),
+      toString: () => text,
+    };
+    const document = { baseURI: page, activeElement: field, querySelectorAll: (q) => (/^a\[/.test(q) ? links : []) };
+    const targets = [];
+    f.api.scripting.executeScript = async ({ func, args = [], target }) => {
+      if (!func) return [];
+      targets.push(target);
+      if (!readable) throw new Error("Cannot access contents of the page");
+      return [{ frameId: 0, result: JSON.parse(JSON.stringify(func.name === "pageImages" ? images : func(...args))) }];
+    };
+    const from = fetched.length;
+    load(f.api, false, { document, getSelection: () => selection });
+    await settle();
+    await f.listeners.menu({ menuItemId: item, pageUrl: page, frameId: 4, selectionText: text.replace(/\s+/g, " "), ...info }, { id: 1, incognito: false });
+    await settle();
+    const sent = natives(f.calls).filter((m) => m.links);
+    assert.ok(sent.length <= 1, `${sent.length} messages`);
+    assert.deepEqual(fetched.slice(from), [], "no address is contacted");
+    if (item === "mdm-selected") for (const t of targets) assert.deepEqual(JSON.parse(JSON.stringify(t)), { tabId: 1, frameIds: [4] }, "the selection's own frame");
+    return { links: sent.length ? sent[0].links : [], message: sent[0], tabs: f.calls.filter((c) => c[0] === "openTab").map((c) => c[1]) };
+  };
+  const takes = async (what, given, want) => {
+    const got = await choose(given);
+    assert.deepEqual([got.links, got.tabs], [want, want.length ? [] : nothing], what);
+    return got;
+  };
+  const one = "https://files.test/a.zip";
+  const two = "https://files.test/b.zip";
+
+  const { message } = await takes("one address", { text: one }, [one]);
+  assert.deepEqual([message.referrer, message.cookies, message.private], [page, "sid=1", false], "sent as a page's links are");
+  await takes("several, on lines and in a sentence, each once", { text: `Part 1: ${one}\r\nPart 2:\t${two}\n\n${one} and ftp://files.test/c.iso or ${magnet}` }, [one, two, "ftp://files.test/c.iso", magnet]);
+  // Text around an address stays out of it; what belongs to it stays in.
+  for (const [text, want] of [
+    [`Get it (${one}).`, [one]],
+    [`"${one}", '${two}'!`, [one, two]],
+    [`\u201c${one}\u201d \u00ab${two}\u00bb`, [one, two]],
+    [`<${one}> <a href="${two}">b</a>`, [one, two]],
+    [`[file](${one}) **${two}**`, [one, two]],
+    [`[url]${one}[/url] [url=${two}]b[/url]`, [one, two]],
+    [`${one},${two};${magnet}`, [one, two, magnet]],
+    [`\u4e0b\u8f7d\uff1a${one}\u3002`, [one]],
+    [`Link${one}`, [one]],
+    ["https://files.test/Name_(film)_[1080p].mkv.", ["https://files.test/Name_(film)_[1080p].mkv"]],
+    ["https://files.test/get?id=1&amp;part=2", ["https://files.test/get?id=1&part=2"]],
+    ["HTTPS://Files.test/A.zip", ["https://files.test/A.zip"]],
+    // A break a forum hides in a long word is not part of the address.
+    ["https://files.test/very\u200blong.zip\u200b", ["https://files.test/verylong.zip"]],
+    // An address the page shows shortened leads nowhere.
+    [`https://files.test/abc\u2026.zip https://files.test/abc... ${one}`, [one]],
+  ]) await takes(text, { text }, want);
+  // Links beside text: the links alone, as before (none outside the selection).
+  await takes("a link beside an address", { text: `the file ${two}`, links: [{ href: one, selected: true }, { href: "https://files.test/not-selected.zip" }] }, [one]);
+  await takes("a link MDM can't take beside an address", { text: `me ${two}`, links: [{ href: "mailto:me@files.test", selected: true }] }, [two]);
+  // A picture in the selection goes with the address beside it, marked.
+  const picture = "https://files.test/cover.jpg";
+  const both = await takes("a picture beside an address", { text: one, images: [{ url: picture, w: 100, h: 100, type: "" }] }, [one, picture]);
+  assert.deepEqual(both.message.pageImages, [picture]);
+  // A text field: its selected part only, never the rest of it, nor a password.
+  const value = `${two}\n${one}\nhttps://files.test/z.zip`;
+  const at = value.indexOf(one);
+  await takes("a text box", { field: { tagName: "TEXTAREA", value, selectionStart: at, selectionEnd: at + one.length } }, [one]);
+  await takes("a text box in an open shadow root", { field: { tagName: "X-BOX", shadowRoot: { activeElement: { tagName: "INPUT", type: "text", value: one, selectionStart: 0, selectionEnd: one.length } } } }, [one]);
+  await takes("a password", { field: { tagName: "INPUT", type: "password", value: one, selectionStart: 0, selectionEnd: one.length } }, []);
+  // A page extensions can't read (or a selection its script can't see): the browser's own copy of
+  // the text. A long one may be cut anywhere: an address it ends in isn't sent.
+  await takes("a page that can't be read", { readable: false, info: { selectionText: `${one} ${two}` } }, [one, two]);
+  await takes("a closed shadow root", { info: { selectionText: one } }, [one]);
+  await takes("a long text, cut", { readable: false, info: { selectionText: `${one} ${"x".repeat(2000)} https://files.test/cut-he` } }, [one]);
+  // The page's own text is whole however long it is.
+  await takes("a long selection", { text: `${"word ".repeat(20000)}${one}`, info: { selectionText: "word word" } }, [one]);
+  // Nothing to take: said, not silent.
+  for (const text of ["just some words", "me@files.test file:///C:/a.zip", "https:// http://.", "blob:https://files.test/1-2-3", "magnet:?dn=no-hash"]) await takes(text, { text }, []);
+  await takes("a page without links", { item: "mdm-all", text: one }, []);
+  ok("#3321: Download selected links: addresses written as text, and a word when there is nothing");
 }
 
 // The download button over videos: the page asks once a minute per site, a click opens the
@@ -2502,6 +2631,12 @@ const MPD = (protect) => `<?xml version="1.0"?>
   const video = readText("../../extension/video.js");
   const icon = readFileSync(new URL("../../extension/icons/icon-48.png", import.meta.url)).toString("base64");
   assert.ok(video.includes(`"data:image/png;base64,${icon}"`), "video.js's LOGO is extension/icons/icon-48.png");
+  // Loaded as the button shows, not as the script starts (#3638: a load of its own in an empty
+  // frame a page sends a form into).
+  const loads = [...video.matchAll(/\.src = LOGO/g)].map((m) => m.index);
+  const from = video.indexOf("function wearLogo()");
+  assert.ok(loads.length === 1 && loads[0] > from && loads[0] < video.indexOf("function show(v)", from), "video.js loads its logo in wearLogo only");
+  assert.equal(video.match(/\bwearLogo\(\)/g).length, 2, "video.js's wearLogo is called once, in show");
   ok("video button logo");
 }
 
@@ -5545,6 +5680,23 @@ const popupState = (listeners) =>
   ok("#208: a private window's refusal names nothing");
 }
 
+// A tracker can encode the extension and supply a different attachment name.
+{
+  for (const firefox of [false, true]) {
+    const { api, calls, listeners } = fakeApi({ firefox, types: "ZIP", rules: { torrents: false } });
+    load(api, firefox);
+    for (const [id, path] of ["file%2Etorrent", "file.tor%72ent", "file%252Etorrent", "a.zip?name=x.torrent"].entries()) {
+      const item = { id: id + 80, url: "https://tracker.test/" + path, filename: "bundle.zip" };
+      if (firefox) listeners.created(item);
+      else listeners.determining(item, () => {});
+      await settle();
+    }
+    assert.deepEqual(notices(calls).map((n) => n.why), ["torrents", "torrents"]);
+    assert.deepEqual(natives(calls).map((m) => m.url), ["https://tracker.test/file%252Etorrent", "https://tracker.test/a.zip?name=x.torrent"]);
+  }
+  ok("#1058: decode the torrent path once and leave the request URL alone");
+}
+
 // #1058: the app's Torrent settings leave torrents to the browser (its own torrent client): a
 // .torrent (a tracker's download.php named by Content-Disposition, or a .torrent address) stays
 // with the browser and says why; other types go as before. On, or a host before it: taken.
@@ -6161,6 +6313,11 @@ const ask = (listeners) => (m, sender) => new Promise((r) => listeners.message(m
     assert.ok(await kept({ id: 71, url: "https://files.test/l.zip", referrer: "https://site.test/get?id=9&__cf_chl_rt_tk=abc", filename: "l.zip" }), "the link's page, after its check");
     assert.ok(!(await kept({ id: 72, url: "https://files.test/m.zip", referrer: "https://site.test/get?id=9&__cf_chl_rt_tk=abc", filename: "m.zip" })), "once");
     assert.equal(natives(calls).length, 3);
+    // A file link with a #part: the HTTP request need not include it. With no referrer the
+    // address alone identifies the click. Its query (including an encoded #) still matters.
+    await send({ type: "bypass", url: "https://site.test/a.zip?id=1%23b#download" }, page);
+    assert.ok(!(await kept({ id: 74, url: "https://site.test/a.zip?id=1", filename: "a.zip" })), "a different query");
+    assert.ok(await kept({ id: 75, url: "https://site.test/a.zip?id=1%23b", filename: "a.zip" }), "the request without its fragment");
   }
   // Firefox (on a Mac too): page.js follows the link once the background has it (the browser
   // alone does nothing with an Alt+click); the page load's answer is the download. Straight, by a
@@ -6190,6 +6347,13 @@ const ask = (listeners) => (m, sender) => new Promise((r) => listeners.message(m
     await settle();
     assert.deepEqual(natives(calls), []);
     assert.deepEqual(steps(calls), []);
+    // The first address of a redirect also loses the #part. The answer can arrive after
+    // the same-tab grace period, while the link itself still belongs to the browser.
+    await send({ type: "bypass", url: "https://site.test/go?id=42#file" }, page);
+    listeners.beforeRedirect({ url: "https://site.test/go?id=42", redirectUrl: "https://cdn.test/f.zip", type: "main_frame", tabId: 3 });
+    clock.t += 30000;
+    assert.deepEqual(await held(listeners, answer("https://cdn.test/f.zip", zip, { requestId: "r5" })), {}, "redirect from a link with a fragment");
+    assert.deepEqual(natives(calls), []);
   }
   // Safari: Option+click downloads the link itself (nothing to see here); a plain click on another
   // link of that page right after is still offered to the app.
@@ -6203,6 +6367,28 @@ const ask = (listeners) => (m, sender) => new Promise((r) => listeners.message(m
     assert.equal(natives(calls).length, 1);
   }
   ok("#332: Alt / Option+click: the link, its redirect, a script's download after it, once; Chrome, Firefox, Safari orders");
+}
+// Firefox lists no field of a form over about 1 MB (seen in Firefox 162): sent again it would be
+// empty. Its Content-Length tells it from a form that has no field.
+{
+  const post = async (firefox, length) => {
+    const { api, calls, listeners } = fakeApi({ firefox });
+    load(api, firefox);
+    const url = "https://site.test/form/no-fields";
+    listeners.beforeRequest({ method: "POST", url, requestId: "50", requestBody: { formData: {} } });
+    const headers = [{ name: "Content-Type", value: "application/x-www-form-urlencoded" }];
+    if (length !== null) headers.push({ name: "Content-Length", value: String(length) });
+    listeners.beforeSendHeaders({ method: "POST", url, requestId: "50", requestHeaders: headers });
+    if (firefox) await held(listeners, answer(url, { "Content-Type": "application/zip", "Content-Disposition": "attachment; filename=out.zip" }, { method: "POST", requestId: "50" }));
+    else listeners.determining({ id: 50, url, filename: "out.zip" }, () => {});
+    await settle();
+    return natives(calls).filter((m) => m.url === url).map((m) => m.post);
+  };
+  assert.deepEqual(await post(true, 1080002), [], "Firefox: a big form stays with the browser");
+  assert.deepEqual(await post(true, null), [], "Firefox: nor is a form of unknown size sent empty");
+  assert.deepEqual(await post(true, 0), [""], "Firefox: a form without a field goes to the app");
+  assert.deepEqual(await post(false, null), [""], "Chromium names every field: none is none");
+  ok("forms: one Firefox lists no field of is never sent again empty");
 }
 // A private window's download goes as one; a tab opened only for it closes with it.
 {
@@ -6762,6 +6948,26 @@ for (const here of [true, false]) {
   assert.deepEqual(fetched.slice(from).filter(([u]) => /\/api\//.test(u)), [], "nothing to any remote control");
   ok("this computer: the button's question, Download video and a download go to its MDM");
 }
+// Another MDM: apply the file type list to the decoded filename, but send the untouched link.
+{
+  const links = ["file%2Ezip?x=.html", "book.p%64f", "bad%ZZ.zip", "page.html?f=.zip", "file%252Ezip"].map((s) => "https://x.test/" + s);
+  const server = "https://server-test.test:8463/";
+  for (const types of ["ZIP PDF", ""]) {
+    const { api, listeners, store } = fakeApi({ firefox: false, types, pageLinks: links });
+    load(api, false);
+    await settle();
+    store.remote = { url: server, token: "token-test" };
+    const sent = [];
+    served[server + "api/add"] = (opts) => {
+      sent.push(JSON.parse(opts.body).url);
+      return { status: 200, body: { ok: true } };
+    };
+    await listeners.menu({ menuItemId: "mdm-all", pageUrl: "https://x.test/" }, { id: 7 });
+    assert.deepEqual(sent, types ? links.slice(0, 3) : [], "respect the configured list, even when empty");
+  }
+  ok("#1596: remote links use the actual file type list and preserve encoded URLs");
+}
+
 // Another MDM: remote links capped, filtered, notice reported, early stop on unreachable, 401 unpair, and file without url.
 {
   const film = "https://tube.test/watch?v=1";
@@ -7353,6 +7559,28 @@ const MP4 = (() => {
   assert.ok(js.length > 10);
   assert.deepEqual(js, rust, "the extension's and the app's signature parameters");
   ok("#1092: a video its player loaded again, signed anew, is one video: its newest load");
+
+  // A master playlist and what loaded with it. Its own playlists, their addresses changed on the
+  // way (none it names was loaded): the master.
+  const master = (url, at, more = {}) => stream(url, 0, { at, master: true, joined: false, height: 1080, ...more });
+  const part = (url, at, more = {}) => stream(url, 0, { at, master: false, joined: false, height: 0, ...more });
+  const near = { duration: 60, alone: true, height: 720 };
+  const M1 = "https://cdn.v.test/a/master.m3u8";
+  assert.equal(choose([master(M1, 1000), part("https://cdn.v.test/a/s1g/720p.m3u8", 1200), part("https://cdn.v.test/a/s1g/sound.m3u8", 1250)], near), M1);
+  // Two players of a page that load together are two videos, whatever their playlists are.
+  for (const [what, cands] of [
+    ["two masters", [master(M1, 1000), master("https://cdn.v.test/b/master.m3u8", 1100)]],
+    ["two masters, one folder", [master(M1, 1000), master("https://cdn.v.test/a/other.m3u8", 1100)]],
+    ["no master", [part("https://cdn.v.test/a/index.m3u8", 1000), part("https://cdn.v.test/b/index.m3u8", 1100)]],
+    ["another folder", [master(M1, 1000), part("https://cdn.v.test/b/index.m3u8", 1100)]],
+    ["the master's own playlist loaded", [master(M1, 1000, { joined: true }), part("https://cdn.v.test/a/b.m3u8", 1100)]],
+    ["loaded before the master", [part("https://cdn.v.test/a/b.m3u8", 900), master(M1, 1000)]],
+    ["long after the master", [master(M1, 1000), part("https://cdn.v.test/a/b.m3u8", 4000)]],
+    ["a site's root", [master("https://cdn.v.test/a.m3u8", 1000), part("https://cdn.v.test/b.m3u8", 1100)]],
+  ]) {
+    assert.equal(choose(cands, near), "several 2", what);
+  }
+  ok("what the tab played: a master stands for its own playlists only; two players loading together are asked about");
 }
 
 // #1092, from the button's question to the app: a feed's player fetched files in ranges (kept
@@ -7984,7 +8212,7 @@ const until = async (what, ms, check) => {
   ];
   picture.children.push(imgs[2]);
   const anchors = ["p1.jpg", "p3.png", "p3.png#zoom", "notes.pdf", "view.php?img=1.jpg", "ftp://pics.test/raw.tif", "javascript:void 0"].map((h) => el("A", {}, { href: abs(h) }));
-  ctx.document = { baseURI: base, querySelectorAll: (q) => (q === "img" ? imgs : q === "a[href]" ? anchors : []) };
+  ctx.document = { baseURI: base, querySelectorAll: (q) => (q === "img" ? imgs : q === "a[*|href]" ? anchors : []) };
   const found = JSON.parse(JSON.stringify(ctx.pageImages()));
   assert.deepEqual(found, [
     { url: abs("icon.png"), w: 48, h: 48, type: "" },
@@ -8654,6 +8882,88 @@ const until = async (what, ms, check) => {
   }
   offset = 0;
   ok("Chrome 109: a native port keeps the worker up while a download is handed over, and only then");
+}
+{
+  // A trick-play (I-frames only) playlist is a player's hover preview, never the video; a master
+  // playlist stands for its variants and sound playlists, also when several loaded at once.
+  served = {
+    "https://streams.test/preview.m3u8": {
+      body: "#EXTM3U\n#EXT-X-I-FRAMES-ONLY\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nf0.ts\n#EXT-X-ENDLIST\n",
+    },
+    "https://streams.test/v/master.m3u8": {
+      body: "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\n720p/index.m3u8\n",
+    },
+    "https://streams.test/v/720p/index.m3u8": {
+      body: "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\na.ts\n#EXT-X-ENDLIST\n",
+    },
+  };
+  const page = "https://watch.test/ep/1";
+  const tabs = { 4: { id: 4, url: page, title: "Episode 1", incognito: false } };
+  const { api, listeners } = fakeApi({
+    firefox: false,
+    tabs,
+    rules: { videoLookup: true },
+    lookup: () => ({ ok: true, lookup: { state: "pending", token: "t1" } }),
+  });
+  load(api, false);
+  listeners.tabUpdated(4, { url: page });
+  await settle();
+  for (const u of [
+    "https://streams.test/preview.m3u8",
+    "https://streams.test/v/master.m3u8",
+    "https://streams.test/v/720p/index.m3u8",
+  ]) {
+    listeners.responseStarted(res(u, "xmlhttprequest", H("application/vnd.apple.mpegurl"), { tabId: 4 }));
+  }
+  await settle();
+  await popupAsk(listeners, { type: "media", tab: 4 });
+  const message = (m, frameId = 0) =>
+    new Promise((r) => listeners.message(m, { id: "ours", url: page, frameId, tab: tabs[4] }, (x) => r(JSON.parse(JSON.stringify(x)))));
+  const looked = await message({ type: "video-lookup", url: page, title: "Episode 1" });
+  assert.deepEqual(looked, {
+    lookup: { state: "pending", token: "t1" },
+    show: "https://streams.test/v/master.m3u8",
+  });
+  const played = await message({ type: "video-played", duration: 4, height: 720 });
+  assert.equal(played.played.url, "https://streams.test/v/master.m3u8");
+  assert.equal(played.played.stream, true);
+  ok("video button: a trick-play preview is skipped and the master playlist preferred");
+
+  // The preview alone (the video not started): no stream is known, and nothing played.
+  const reload = async (urls) => {
+    listeners.tabUpdated(4, { url: "https://elsewhere.test/" });
+    listeners.tabUpdated(4, { url: page });
+    await settle();
+    for (const u of urls) listeners.responseStarted(res(u, "xmlhttprequest", H("application/vnd.apple.mpegurl"), { tabId: 4 }));
+    await settle();
+    await popupAsk(listeners, { type: "media", tab: 4 });
+  };
+  await reload(["https://streams.test/preview.m3u8"]);
+  assert.deepEqual(await message({ type: "video-played", duration: 4, height: 720, alone: true }), {});
+  assert.equal((await message({ type: "video-lookup", url: page, title: "Episode 1" })).show, page, "the page alone, no stream");
+
+  // Two players that load together, each its own video of the same length: asked, not guessed; the
+  // button's stream stays the first one's, never the other's for being a master.
+  served["https://streams.test/w/index.m3u8"] = served["https://streams.test/v/720p/index.m3u8"];
+  await reload(["https://streams.test/w/index.m3u8", "https://streams.test/v/master.m3u8", "https://streams.test/v/720p/index.m3u8"]);
+  assert.deepEqual(await message({ type: "video-played", duration: 4, height: 480 }), { several: 2 });
+  assert.equal((await message({ type: "video-lookup", url: page, title: "Episode 1" })).show, "https://streams.test/w/index.m3u8");
+  ok("video button: a preview alone is no video, and two players that load together stay two");
+
+  // Nothing read before (no popup, no question what played): the button's look-up reads the
+  // stream it would send, finds a preview, and sends the video. A tab's only stream isn't read.
+  const fresh = async (urls) => {
+    listeners.tabUpdated(4, { url: "https://elsewhere.test/" });
+    listeners.tabUpdated(4, { url: page });
+    await settle();
+    for (const u of urls) listeners.responseStarted(res(u, "xmlhttprequest", H("application/vnd.apple.mpegurl"), { tabId: 4 }));
+    await settle();
+    return (await message({ type: "video-lookup", url: page, title: "Episode 1" })).show;
+  };
+  const video = "https://streams.test/v/master.m3u8";
+  assert.equal(await fresh(["https://streams.test/preview.m3u8", video, "https://streams.test/v/720p/index.m3u8"]), video);
+  assert.equal(await fresh(["https://streams.test/preview.m3u8"]), "https://streams.test/preview.m3u8", "the only stream, not read");
+  ok("video button: a preview that loaded first is read at the look-up, and the video sent");
 }
 assert.deepEqual(complaints, [], "nothing written to the console as an error or warning");
 
