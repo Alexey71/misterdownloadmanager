@@ -44,8 +44,8 @@
 //! WARP draws right on those cards, but keeps the processor busier, so OpenGL comes
 //! first. WARP failing too is remembered apart (`direct3d-software-failed.txt`), and OpenGL draws.
 //! Direct3D 12 on a card is remembered the same way (`direct3d-failed.txt`) and OpenGL draws next:
-//! the window froze inside its driver ([`d3d_driver_frame`]), or MDM crashed inside the card
-//! maker's driver ([`d3d_crash_frame`]).
+//! the window froze inside its driver ([`d3d_driver_frame`]) or in wgpu's wait for the card
+//! ([`d3d_wait_frame`]), or MDM crashed inside the card maker's driver ([`d3d_crash_frame`]).
 //!
 //! Windows without a graphics card's driver (#476: Windows Server, a virtual machine, Remote
 //! Desktop): WARP draws, and costs many times the processor Mesa's software OpenGL (llvmpipe)
@@ -77,7 +77,7 @@
 //! driver: [`gl_crash_testing`]).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -824,7 +824,8 @@ pub enum Why {
     LostTwice,
     /// OpenGL older than MDM can draw with ([`gl_unfit`], #835).
     TooOld,
-    /// The window froze inside the driver ([`gl_driver_frame`], [`d3d_driver_frame`], #847).
+    /// The window froze inside the driver ([`gl_driver_frame`], [`d3d_driver_frame`], #847) or
+    /// waiting for the card ([`d3d_wait_frame`], #3345).
     FrozeInDriver,
     /// MDM crashed inside the driver ([`gl_crash_frame`], #1659; [`d3d_crash_frame`], #3292).
     CrashedInDriver,
@@ -1853,6 +1854,74 @@ pub fn d3d_driver_frame<'a>(modules: impl IntoIterator<Item = Option<&'a str>>) 
     None
 }
 
+/// Where a frozen window thread's stack (its frames' modules and functions, top first) shows it in
+/// wgpu's own wait for the graphics card, which leaves no driver module for [`d3d_driver_frame`]
+/// to see. #3345's window thread waited on a Direct3D 12 fence for the card to finish earlier
+/// work, #562's for the window's next image: only `ntdll.dll` and `KERNELBASE.dll` (Windows' wait
+/// functions) stood above the program's code. What tells such a wait from one of MDM's own (a
+/// lock, a sleep, a channel) is the program's function that called Windows: one of wgpu's Direct3D
+/// 12 waits ([`dx12_wait`]). So this needs the functions' names, which a release's report has once
+/// its symbols are fetched. Another module above the program's code (another program's hook), or
+/// another function first, isn't it. Said for the failure's details, if so.
+pub fn d3d_wait_frame<'a>(
+    frames: impl IntoIterator<Item = (Option<&'a str>, Option<&'a str>)>,
+) -> Option<String> {
+    let mut waiting = false;
+    for (module, function) in frames {
+        let module = module?.to_ascii_lowercase();
+        if matches!(
+            module.as_str(),
+            "ntdll.dll" | "kernelbase.dll" | "kernel32.dll"
+        ) {
+            waiting = true;
+            continue;
+        }
+        if !waiting || !module.ends_with(".exe") {
+            return None;
+        }
+        let function = function?;
+        // Windows' function called through its Rust binding, where that isn't inlined.
+        // platform-calls-ok: a function's name in a report is compared, nothing is called
+        if function.starts_with("windows::") || function.starts_with("windows_core::") {
+            continue;
+        }
+        return dx12_wait(function).then(|| "wgpu's wait for the graphics card".to_owned());
+    }
+    None
+}
+
+/// Is `function` (as a report names it) one of wgpu-hal's Direct3D 12 functions that wait for the
+/// card? `Device::wait` (a fence), `SwapChain::wait` (the window's next image, inlined into
+/// `acquire_texture`), `wait_for_present_queue_idle` (inlined into `configure` and
+/// `unconfigure`) and the queue's `wait_for_idle`. A release's names are its generic callers':
+/// `wgpu_hal::dynamic::device::impl$0::wait<wgpu_hal::dx12::Device>()` (#3345).
+fn dx12_wait(function: &str) -> bool {
+    // A report's names end in `()` or in their arguments, which say nothing of the function.
+    let function = function.split('(').next().unwrap_or(function);
+    if !(function.starts_with("wgpu_hal::") || function.starts_with("<wgpu_hal::dx12::"))
+        || !function.contains("wgpu_hal::dx12::")
+    {
+        return false;
+    }
+    // The name without its generic arguments, then its last part. A name that begins with `<`
+    // (`<wgpu_hal::dx12::Device as wgpu_hal::Device>::wait`) has its function after them.
+    let name = match function.find('<') {
+        Some(at) if at > 0 => &function[..at],
+        _ => function,
+    };
+    matches!(
+        name.rsplit("::").next(),
+        Some(
+            "wait"
+                | "acquire_texture"
+                | "configure"
+                | "unconfigure"
+                | "wait_for_present_queue_idle"
+                | "wait_for_idle"
+        )
+    )
+}
+
 /// Where a crashed thread's stack (its frames' modules, top first; None: a frame of no known
 /// module) shows MDM crashed inside a card maker's Direct3D 12 driver (#3292: `nvwgf2umx.dll`
 /// under `D3D12Core.dll` and `dxgi.dll`, as a frame was shown): NVIDIA's `nvwgf2um*.dll`, AMD's
@@ -1917,16 +1986,17 @@ fn beside_d3d_driver(module: &str) -> bool {
     )
 }
 
-/// The window froze inside Direct3D 12's driver on a graphics card (the crash report's window
-/// read it from the freeze's stack, [`d3d_driver_frame`]): remembered as for OpenGL's
+/// The window froze inside Direct3D 12's driver on a graphics card, or waiting for the card (the
+/// crash report's window read it from the freeze's stack, [`d3d_driver_frame`],
+/// [`d3d_wait_frame`]): remembered as for OpenGL's
 /// ([`remember_gl_froze`]), so the next starts draw with OpenGL, and Direct3D 12 is tried again
 /// as [`wait`] says or after a driver update (#847). Windows only.
-pub fn remember_d3d_froze(module: &str, seconds: u64) {
+pub fn remember_d3d_froze(place: &str, seconds: u64) {
     if !cfg!(windows) {
         return;
     }
     let name = Way::Card.name();
-    let details = format!("the window froze for {seconds} s inside {module} as {name} drew");
+    let details = format!("the window froze for {seconds} s inside {place} as {name} drew");
     tracing::warn!("{name} can't draw MDM here: {details}; passed over from the next start");
     remember_failure(Way::Card, Why::FrozeInDriver, &details);
 }
@@ -1942,6 +2012,12 @@ pub fn remember_d3d_crashed(module: &str) {
     let details = format!("MDM crashed inside {module} as {name} drew");
     tracing::warn!("{name} can't draw MDM here: {details}; passed over from the next start");
     remember_failure(Way::Card, Why::CrashedInDriver, &details);
+}
+
+/// `MDM_TEST_SOFTWARE_CARD=1` in an off-screen test copy: a software renderer counts as a graphics
+/// card, for the crash report's window too (a freeze waiting for WARP, noted as a card's).
+pub fn software_card_testing() -> bool {
+    testing("MDM_TEST_SOFTWARE_CARD")
 }
 
 /// The way an OpenGL session's failure is remembered for, and its name.
@@ -2379,6 +2455,40 @@ fn gl_paint_failed(main: bool, error: &str, in_a_row: u32, failing_for: std::tim
     start_again(&why);
 }
 
+/// Where the main window is, for the copy that takes over when MDM starts again
+/// ([`start_again`], from any thread): [`IN_SIGHT`], [`HIDDEN`] or [`MINIMIZED`].
+static WINDOW: AtomicU8 = AtomicU8::new(IN_SIGHT);
+const IN_SIGHT: u8 = 0;
+const HIDDEN: u8 = 1;
+const MINIMIZED: u8 = 2;
+
+/// The command line's word for a start that shows the main window minimized: MDM started again
+/// while it was ([`start_again`]).
+pub const START_MINIMIZED: &str = "/minimized";
+
+/// The main window as it is now, noted as MDM starts and at each tick: `hidden` in the
+/// notification area, or `minimized`.
+pub fn note_window(hidden: bool, minimized: bool) {
+    let at = match (hidden, minimized) {
+        (true, _) => HIDDEN,
+        (_, true) => MINIMIZED,
+        _ => IN_SIGHT,
+    };
+    WINDOW.store(at, Ordering::Relaxed);
+}
+
+/// The command line of the copy that takes over: the window goes where it was (`window`), so a
+/// graphics card's reset doesn't bring MDM in front out of the notification area.
+fn again_args(window: u8) -> Vec<&'static str> {
+    let mut args = vec![crate::update::UPDATED];
+    match window {
+        HIDDEN => args.push(mdm_ipc::FROM_HOST),
+        MINIMIZED => args.push(START_MINIMIZED),
+        _ => {}
+    }
+    args
+}
+
 /// End this copy and start MDM again: the new one waits for this one to be gone (as after
 /// an update), and draws as the failure markers now say.
 pub fn start_again(why: &str) -> ! {
@@ -2393,7 +2503,7 @@ pub fn start_again(why: &str) -> ! {
     let program = crate::unix::program();
     let started = program.and_then(|exe| {
         std::process::Command::new(exe)
-            .arg(crate::update::UPDATED)
+            .args(again_args(WINDOW.load(Ordering::Relaxed)))
             // An override would bring the same failure back.
             .env_remove("MDM_RENDERER")
             .spawn()
@@ -3328,7 +3438,18 @@ mod gpu {
                     per.as_millis(),
                     base.as_millis()
                 );
-                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                // Asked again and again, never waited for: wgpu holds a lock through such a wait
+                // (`Device::poll`, its snatch lock) that the main window's present needs too, so
+                // this thread, not the busy card, would stop the window until the work was done.
+                let (done, finished) = std::sync::mpsc::channel();
+                queue.on_submitted_work_done(move || {
+                    let _ = done.send(());
+                });
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    finished.recv_timeout(Duration::from_millis(50))
+                {
+                    let _ = device.poll(wgpu::PollType::Poll);
+                }
                 tracing::info!(
                     "gpu busy: the work was done {} ms after it was queued",
                     queued.elapsed().as_millis()
@@ -3575,6 +3696,28 @@ fn choose(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// A graphics card lost while MDM is hidden in the notification area or minimized: the copy
+    /// that takes over is told so, and only then.
+    #[test]
+    fn started_again_the_window_stays_where_it_was() {
+        use crate::update::UPDATED;
+        assert_eq!(again_args(IN_SIGHT), [UPDATED]);
+        assert_eq!(again_args(HIDDEN), [UPDATED, mdm_ipc::FROM_HOST]);
+        assert_eq!(again_args(MINIMIZED), [UPDATED, START_MINIMIZED]);
+        // Hidden, it opens nothing: the command only says how the start goes.
+        let args = again_args(HIDDEN)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let cmd = mdm_ipc::parse_args(&args).unwrap();
+        assert!(cmd.hidden && !cmd.startup && cmd.show.is_none());
+        let args = again_args(MINIMIZED)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        assert!(mdm_ipc::parse_args(&args).is_none());
+    }
 
     /// #3345: a new window waits while the graphics card is busy, at most `NEW_WINDOW_WAIT`
     /// counted from the first pass it waited in; never while the card has nothing to do.
@@ -4113,6 +4256,129 @@ mod tests {
             vec![None, None],
         ] {
             assert_eq!(d3d_driver_frame(stack), None);
+        }
+    }
+
+    /// A freeze's window thread in wgpu's own wait for the graphics card (#3345, #562: the frames
+    /// as their reports have them), and not in a wait of MDM's own, another program's hook, or a
+    /// report without function names (#2729).
+    #[test]
+    fn a_freeze_in_wgpus_wait_for_the_card() {
+        let mdm = "misterdownloadmanager.exe";
+        let stack = |above: &[&'static str], functions: &[&'static str]| {
+            let above = above.iter().map(|m| (Some(*m), None));
+            let own = functions.iter().map(|f| (Some(mdm), Some(*f)));
+            above.chain(own).collect::<Vec<_>>()
+        };
+        let waits = ["ntdll.dll", "KERNELBASE.dll"];
+        let maintain = "wgpu_core::device::resource::Device::maintain()";
+        for f in [
+            // #3345, #562: word for word, with their `()`.
+            "wgpu_hal::dynamic::device::impl$0::wait<wgpu_hal::dx12::Device>()",
+            "wgpu_hal::dynamic::surface::impl$0::acquire_texture<wgpu_hal::dx12::Surface>()",
+            // A build from source's report, word for word.
+            "wgpu_hal::dx12::device::impl$1::wait()",
+            // Not seen in a report: wgpu's other waits (the next image, a surface configured
+            // again, a queue emptied), and a name that lists its arguments, as others there do.
+            "wgpu_hal::dx12::SwapChain::wait()",
+            "wgpu_hal::dx12::Device::wait_for_present_queue_idle()",
+            "wgpu_hal::dynamic::surface::impl$0::configure<wgpu_hal::dx12::Surface>()",
+            "wgpu_hal::dynamic::queue::impl$0::wait_for_idle<wgpu_hal::dx12::Queue>()",
+            "wgpu_hal::dx12::device::impl$1::wait(wgpu_hal::dx12::Device*, wgpu_hal::dx12::Fence*)",
+        ] {
+            assert_eq!(
+                d3d_wait_frame(stack(&waits, &[f, maintain])).as_deref(),
+                Some("wgpu's wait for the graphics card"),
+                "{f}"
+            );
+        }
+        // Windows' wait function called through its Rust binding (a build from source).
+        let bound = [
+            // platform-calls-ok: a function's name as a report has it, not a call
+            "windows::Win32::System::Threading::WaitForSingleObject()",
+            "wgpu_hal::dx12::device::impl$1::wait()",
+        ];
+        assert!(d3d_wait_frame(stack(&waits, &bound)).is_some());
+
+        let device_wait = "wgpu_hal::dynamic::device::impl$0::wait<wgpu_hal::dx12::Device>()";
+        for (above, functions) in [
+            // MDM's own waits, wgpu's frames below them or not.
+            (
+                &waits[..],
+                &["std::thread::functions::sleep()", device_wait][..],
+            ),
+            (
+                &waits,
+                &[
+                    "mdm_app::help::About::show(egui::context::Context*)",
+                    device_wait,
+                ],
+            ),
+            // Its arguments name the card's wait, not itself.
+            (
+                &waits,
+                &["mdm_app::app::App::wait(wgpu_hal::dx12::Device*)"],
+            ),
+            (
+                &waits,
+                &["wgpu_hal::vulkan::Queue::wait(wgpu_hal::dx12::Fence*)"],
+            ),
+            (
+                &waits,
+                &["std::sys::sync::mutex::futex::Mutex::lock_contended()"],
+            ),
+            // A lock of wgpu's, not the card.
+            (
+                &waits,
+                &[
+                    "parking_lot::raw_rwlock::RawRwLock::lock_exclusive_slow()",
+                    "wgpu_hal::dynamic::surface::impl$0::acquire_texture<wgpu_hal::dx12::Surface>()",
+                ],
+            ),
+            (&waits, &[maintain]),
+            // Other work of wgpu's, and another API's wait.
+            (&waits, &["wgpu_hal::dx12::Device::create_buffer()"]),
+            (
+                &waits,
+                &["wgpu_hal::dynamic::device::impl$0::wait<wgpu_hal::vulkan::Device>()"],
+            ),
+            // Running in the function itself, not waiting in Windows.
+            (&[], &[device_wait]),
+            // Another program's hook on Windows' wait.
+            (
+                &["ntdll.dll", "KERNELBASE.dll", "RTSSHooks64.dll"],
+                &[device_wait],
+            ),
+            (&["ntdll.dll", "bdcam64.dll"], &[device_wait]),
+        ] {
+            assert_eq!(
+                d3d_wait_frame(stack(above, functions)),
+                None,
+                "{above:?} {functions:?}"
+            );
+        }
+        // Without the symbols: modules only.
+        let bare = waits.iter().chain([&mdm]).map(|m| (Some(*m), None));
+        assert_eq!(d3d_wait_frame(bare), None);
+        assert_eq!(d3d_wait_frame([(None, None), (None, None)]), None);
+    }
+
+    /// The names of Rust's own style, whose type comes first in angle brackets (`<T as Trait>::f`):
+    /// the function is after them, with or without arguments.
+    #[test]
+    fn a_wait_for_the_card_named_by_its_trait() {
+        for f in [
+            "<wgpu_hal::dx12::Device as wgpu_hal::Device>::wait",
+            "<wgpu_hal::dx12::Device as wgpu_hal::Device>::wait()",
+            "<wgpu_hal::dx12::Device as wgpu_hal::Device>::wait(wgpu_hal::dx12::Fence*)",
+        ] {
+            assert!(dx12_wait(f), "{f}");
+        }
+        for f in [
+            "<wgpu_hal::dx12::Device as wgpu_hal::Device>::create_buffer()",
+            "<wgpu_hal::vulkan::Device as wgpu_hal::Device>::wait()",
+        ] {
+            assert!(!dx12_wait(f), "{f}");
         }
     }
 
