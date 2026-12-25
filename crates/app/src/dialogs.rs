@@ -6395,8 +6395,7 @@ pub fn message(ctx: &egui::Context, id: &str, title: &str, text: &str) -> Outcom
                 false,
             )
             .clicked();
-            let keys =
-                ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape));
+            let keys = ui.input(|i| i.key_pressed(egui::Key::Enter)) || winui::escape_pressed(ui);
             if ok || keys {
                 Outcome::Closed
             } else {
@@ -6623,8 +6622,8 @@ impl LimitNotice {
                     false,
                 )
                 .clicked();
-                let keys = ui
-                    .input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape));
+                let keys =
+                    ui.input(|i| i.key_pressed(egui::Key::Enter)) || winui::escape_pressed(ui);
                 if ok || keys {
                     Outcome::Closed
                 } else {
