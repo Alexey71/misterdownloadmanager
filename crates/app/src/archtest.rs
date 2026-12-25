@@ -776,7 +776,7 @@ fn incomplete_text(name: &str, not: &Ready) -> String {
     crate::i18n::fmt(
         // i18n: in a download's log and the Test archive message: a split archive is tested only once every volume is downloaded; {name} is its file name, {why} which volume is missing
         crate::i18n::t("Not tested yet: {name} isn't complete ({why})"),
-        &[("name", &crate::i18n::isolate(name)), ("why", &why)],
+        &[("name", &crate::i18n::file_name(name)), ("why", &why)],
     )
 }
 
@@ -824,7 +824,7 @@ fn not_tested(name: &str, e: &Error) -> String {
     crate::i18n::fmt(
         // i18n: in a download's log: {name} is the archive's file name, {why} the reason it wasn't tested (as after "Couldn't extract {name}: ")
         crate::i18n::t("Couldn't test {name}: {why}"),
-        &[("name", &crate::i18n::isolate(name)), ("why", &why)],
+        &[("name", &crate::i18n::file_name(name)), ("why", &why)],
     )
 }
 
@@ -832,7 +832,7 @@ fn not_tested(name: &str, e: &Error) -> String {
 /// paragraph of its own (a translation's single line breaks are flowed into one line, where a
 /// right-to-left one would put the name after the words).
 fn format_told(name: &str, text: &str) -> String {
-    format!("{}\n\n{text}", crate::i18n::isolate(name))
+    format!("{}\n\n{text}", crate::i18n::file_name(name))
 }
 
 fn start(job: Job, progress: Arc<AtomicU32>, ctx: &egui::Context) -> Running {
@@ -907,7 +907,7 @@ impl DamagedDialog {
                         // i18n: in the "Damaged archive" window: {name} is the archive's file name
                         crate::i18n::t("{name} is damaged: its test found errors in it.")
                     },
-                    &[("name", &crate::i18n::isolate(&self.name))],
+                    &[("name", &crate::i18n::file_name(&self.name))],
                 );
                 winui::paragraph(
                     &p,
@@ -976,7 +976,7 @@ impl DamagedDialog {
             } else {
                 crate::i18n::t("{name} is damaged: its test found errors in it.")
             },
-            &[("name", &crate::i18n::isolate(&self.name))],
+            &[("name", &crate::i18n::file_name(&self.name))],
         );
         let how = if split {
             crate::i18n::t("Redownload downloads every volume again from the start.")
