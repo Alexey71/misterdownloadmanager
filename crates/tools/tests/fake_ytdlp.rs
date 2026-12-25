@@ -604,6 +604,16 @@ fn fake_ytdlp() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    // The site refuses yt-dlp as well.
+    if mode == "refused" {
+        eprintln!("ERROR: unable to download video data: HTTP Error 403: Forbidden");
+        return ExitCode::FAILURE;
+    }
+    // yt-dlp fails for a reason of its own: the disk is full.
+    if mode == "full" {
+        eprintln!("ERROR: unable to write data: [Errno 28] No space left on device");
+        return ExitCode::FAILURE;
+    }
     // #94: a media server that resolved when looked up doesn't when downloading, once.
     if mode == "dns-once" && tried == 0 {
         eprintln!(
@@ -1022,6 +1032,7 @@ fn part_checks(me: &Path) {
     let lab = rt.block_on(LabServer::start(Config::default())).unwrap();
     let engine = |limit: Option<u64>| mdm_tools::streams::Engine {
         handle: rt.handle().clone(),
+        named_over_https: false,
         opts: mdm_engine::Options {
             max_connections: 4,
             retry_delay: Duration::from_millis(50),
@@ -2326,6 +2337,7 @@ fn thumbnail_only_checks(me: &Path) {
             },
             Some(mdm_tools::streams::Engine {
                 handle: rt.handle().clone(),
+                named_over_https: false,
                 opts: Default::default(),
             }),
         )
@@ -3107,6 +3119,7 @@ fn start_stage_checks(me: &Path) {
             preloaded,
             Some(mdm_tools::streams::Engine {
                 handle: rt.handle().clone(),
+                named_over_https: false,
                 opts: Default::default(),
             }),
             None,
@@ -3198,6 +3211,7 @@ fn engine_checks(me: &Path) {
     let lab = rt.block_on(LabServer::start(Config::default())).unwrap();
     let engine = |connections: u32| mdm_tools::streams::Engine {
         handle: rt.handle().clone(),
+        named_over_https: false,
         opts: mdm_engine::Options {
             max_connections: connections,
             retry_delay: Duration::from_millis(50),
@@ -3550,6 +3564,7 @@ impl TwoStreams {
             &Subs::default(),
             Some(mdm_tools::streams::Engine {
                 handle: rt.handle().clone(),
+                named_over_https: false,
                 opts: mdm_engine::Options {
                     retry_delay: Duration::from_millis(50),
                     ..Default::default()
@@ -3840,6 +3855,7 @@ fn recording_checks(me: &Path) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let engine = || mdm_tools::streams::Engine {
         handle: rt.handle().clone(),
+        named_over_https: false,
         opts: mdm_engine::Options::default(),
     };
     const LIVE: &str = r#"{"id": "live", "title": "Live", "is_live": true, "ext": "mp4",
@@ -4686,6 +4702,7 @@ fn live_ends_checks(me: &Path) {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let engine = || mdm_tools::streams::Engine {
         handle: rt.handle().clone(),
+        named_over_https: false,
         opts: mdm_engine::Options::default(),
     };
     const LIVE: &str = r#"{"id": "live", "title": "Live", "is_live": true, "ext": "mp4",
@@ -5363,6 +5380,7 @@ fn long_name_checks(me: &Path) {
     let lab = rt.block_on(LabServer::start(Config::default())).unwrap();
     let engine = mdm_tools::streams::Engine {
         handle: rt.handle().clone(),
+        named_over_https: false,
         opts: mdm_engine::Options {
             max_connections: 2,
             retry_delay: Duration::from_millis(50),
@@ -5750,6 +5768,7 @@ fn bot_check_alone(me: &Path) {
         .unwrap();
     let engine = |connections: u32| mdm_tools::streams::Engine {
         handle: rt.handle().clone(),
+        named_over_https: false,
         opts: mdm_engine::Options {
             max_connections: connections,
             retry_delay: Duration::from_millis(50),
@@ -5776,8 +5795,9 @@ fn bot_check_checks(
         1 << 20,
         lab.url("/gen/1M/a.m4a?seed=2")
     );
-    let run_as = |video: String, cloudflare: bool| {
+    let run_with = |video: String, cloudflare: bool, mode: &str| {
         let (tools, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        std::fs::write(out.path().join("mode.txt"), mode).unwrap();
         std::fs::write(
             tools.path().join("page.json"),
             format!(
@@ -5815,7 +5835,7 @@ fn bot_check_checks(
         };
         // The folder holds the video only, the engine's or yt-dlp's after a hand-over: no
         // empty part file, no pieces' folder left behind (the fake's own notes aside).
-        let notes = ["format.txt", "loaded.txt", "tries.txt"];
+        let notes = ["format.txt", "loaded.txt", "mode.txt", "tries.txt"];
         if let State::Done(file) = &p.state {
             let mut held: Vec<String> = std::fs::read_dir(out.path())
                 .unwrap()
@@ -5829,6 +5849,7 @@ fn bot_check_checks(
         }
         p
     };
+    let run_as = |video: String, cloudflare: bool| run_with(video, cloudflare, "");
     let run = |video: String| run_as(video, false);
     let hls = |playlist: &str| {
         format!(
@@ -5908,6 +5929,49 @@ fn bot_check_checks(
     }
     // Refused that way too: yt-dlp's.
     handed_over(&run(dash("refuse=403")), "pieces refused both ways");
+
+    // The same with a site rule whose sign-in is kept back from these http addresses (the page is
+    // https): every way is still tried, yt-dlp's last. It gets through: the video. Refused too:
+    // the failure names the rule's box. Failing for a reason of its own: that reason.
+    mdm_tools::proc::set_site_rules(&[mdm_ipc::siterules::SiteRule {
+        site: "127.0.0.1".into(),
+        headers: vec![("Cookie".into(), "rule=1".into())],
+        ..Default::default()
+    }]);
+    for (what, programs, refused) in [
+        (
+            "a playlist, a rule",
+            hls("/hls/720p/index.m3u8?refuse_programs=403"),
+            hls("/hls/720p/index.m3u8?refuse=403"),
+        ),
+        (
+            "pieces, a rule",
+            dash("refuse_programs=403"),
+            dash("refuse=403"),
+        ),
+    ] {
+        let p = run(programs);
+        assert!(
+            matches!(p.state, State::Done(_)),
+            "{what}: {:?}: {:?}",
+            p.state,
+            log_of(&p)
+        );
+        assert_eq!(p.helper.is_none(), browser_like, "{what}: {:?}", p.helper);
+        handed_over(&run(refused.clone()), what);
+        for (mode, names_the_box) in [("refused", true), ("full", false)] {
+            let p = run_with(refused.clone(), false, mode);
+            let State::Failed(e) = &p.state else {
+                panic!("{what}, {mode}: {:?}: {:?}", p.state, log_of(&p));
+            };
+            assert_eq!(
+                e.contains("Send Cookie and Authorization on to unprotected (http) addresses"),
+                names_the_box,
+                "{what}, {mode}: {e}"
+            );
+        }
+    }
+    mdm_tools::proc::set_site_rules(&[]);
 
     // The page itself behind Cloudflare's check: yt-dlp's look-up says to impersonate a
     // browser, and the page is looked up once more so; the log says so.
@@ -6171,6 +6235,7 @@ fn live_checks(me: &Path) {
         &Subs::default(),
         Some(mdm_tools::streams::Engine {
             handle: rt.handle().clone(),
+            named_over_https: false,
             opts: Default::default(),
         }),
     )
